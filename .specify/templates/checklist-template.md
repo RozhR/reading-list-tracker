@@ -9,17 +9,17 @@
 **Marker Semantics**: `[x]` means the criterion has been reviewed and satisfied for requirements quality. It does not mean implementation work is complete.
 
 <!--
-============================================================================
-IMPORTANT: The checklist items below are SAMPLE ITEMS for illustration only.
+  ============================================================================
+  IMPORTANT: The checklist items below are SAMPLE ITEMS for illustration only.
 
-The /speckit-checklist command MUST replace these with actual items based on:
-- User's specific checklist request
-- Feature requirements from spec.md
-- Technical context from plan.md
-- Implementation details from tasks.md
+  The /speckit-checklist command MUST replace these with actual items based on:
+  - User's specific checklist request
+  - Feature requirements from spec.md
+  - Technical context from plan.md
+  - Implementation details from tasks.md
 
-DO NOT keep these sample items in the generated checklist file.
-============================================================================
+  DO NOT keep these sample items in the generated checklist file.
+  ============================================================================
 -->
 
 ## [Category 1]
