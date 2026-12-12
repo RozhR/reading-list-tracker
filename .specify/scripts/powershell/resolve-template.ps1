@@ -1,57 +1,38 @@
-#!/usr/bin/env bash
+#!/usr/bin/env pwsh
 
-set -e
+param(
+    [Parameter(Position=0)]
+    [string]$TemplateName,
+    [switch]$Json,
+    [switch]$Help
+)
 
-SCRIPT_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/common.sh"
+$ErrorActionPreference = 'Stop'
 
-JSON_MODE=false
-TEMPLATE_NAME=""
+if ($Help) {
+    Write-Output "Usage: resolve-template.ps1 <template-name> [-Json]"
+    exit 0
+}
 
-for arg in "$@"; do
-    case "$arg" in
-        --json) JSON_MODE=true ;;
-        --help|-h)
-            echo "Usage: $0 <template-name> [--json]"
-            exit 0
-            ;;
-        -*)
-            echo "ERROR: Unknown option '$arg'" >&2
-            exit 1
-            ;;
-        *)
-            if [[ -n "$TEMPLATE_NAME" ]]; then
-                echo "ERROR: Unexpected argument '$arg'" >&2
-                exit 1
-            fi
-            TEMPLATE_NAME="$arg"
-            ;;
-    esac
-done
-
-if [[ -z "$TEMPLATE_NAME" ]]; then
-    echo "ERROR: Template name is required" >&2
+if (-not $TemplateName) {
+    [Console]::Error.WriteLine("ERROR: Template name is required")
     exit 1
-fi
+}
 
-REPO_ROOT=$(get_repo_root)
-if TEMPLATE_CONTENT=$(resolve_template_content "$TEMPLATE_NAME" "$REPO_ROOT"; status=$?; printf x; exit "$status"); then
-    TEMPLATE_CONTENT="${TEMPLATE_CONTENT%x}"
-else
-    echo "ERROR: Could not resolve required $TEMPLATE_NAME from the template override stack for $REPO_ROOT" >&2
+. "$PSScriptRoot/common.ps1"
+
+$repoRoot = Get-RepoRoot
+$templateContent = Resolve-TemplateContent -TemplateName $TemplateName -RepoRoot $repoRoot
+if ($null -eq $templateContent) {
+    [Console]::Error.WriteLine("ERROR: Could not resolve required $TemplateName from the template override stack for $repoRoot")
     exit 1
-fi
+}
 
-if $JSON_MODE; then
-    if has_jq; then
-        jq -cn \
-            --arg template_name "$TEMPLATE_NAME" \
-            --arg template_content "$TEMPLATE_CONTENT" \
-            '{TEMPLATE_NAME:$template_name,TEMPLATE_CONTENT:$template_content}'
-    else
-        printf '{"TEMPLATE_NAME":"%s","TEMPLATE_CONTENT":"%s"}\n' \
-            "$(json_escape "$TEMPLATE_NAME")" "$(json_escape "$TEMPLATE_CONTENT")"
-    fi
-else
-    printf '%s' "$TEMPLATE_CONTENT"
-fi
+if ($Json) {
+    [PSCustomObject]@{
+        TEMPLATE_NAME = $TemplateName
+        TEMPLATE_CONTENT = $templateContent
+    } | ConvertTo-AsciiJson
+} else {
+    [Console]::Out.Write($templateContent)
+}

@@ -1,512 +1,435 @@
-#!/usr/bin/env bash
-# Common functions and variables for all scripts
+#!/usr/bin/env pwsh
+# Common PowerShell functions analogous to common.sh
+
 
 # Find repository root by searching upward for .specify directory
 # This is the primary marker for spec-kit projects
-find_specify_root() {
-    local dir="${1:-$(pwd)}"
-    # Normalize to absolute path to prevent infinite loop with relative paths
-    # Use -- to handle paths starting with - (e.g., -P, -L)
-    dir="$(cd -- "$dir" 2>/dev/null && pwd)" || return 1
-    local prev_dir=""
-    while true; do
-        if [ -d "$dir/.specify" ]; then
-            echo "$dir"
-            return 0
-        fi
-        # Stop if we've reached filesystem root or dirname stops changing
-        if [ "$dir" = "/" ] || [ "$dir" = "$prev_dir" ]; then
-            break
-        fi
-        prev_dir="$dir"
-        dir="$(dirname "$dir")"
-    done
-    return 1
+function Find-SpecifyRoot {
+    param([string]$StartDir = (Get-Location).Path)
+
+    # Normalize to absolute path to prevent issues with relative paths
+    # Use -LiteralPath to handle paths with wildcard characters ([, ], *, ?)
+    $resolved = Resolve-Path -LiteralPath $StartDir -ErrorAction SilentlyContinue
+    $current = if ($resolved) { $resolved.Path } else { $null }
+    if (-not $current) { return $null }
+
+    while ($true) {
+        if (Test-Path -LiteralPath (Join-Path $current ".specify") -PathType Container) {
+            return $current
+        }
+        $parent = Split-Path $current -Parent
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) {
+            return $null
+        }
+        $current = $parent
+    }
 }
 
 # Resolve an explicit SPECIFY_INIT_DIR project override (the directory that
-# *contains* .specify/), for non-interactive / CI use — e.g. running a Spec Kit
+# *contains* .specify/), for non-interactive / CI use -- e.g. running a Spec Kit
 # command against a member project from a monorepo root without cd.
 #
-# Precondition: SPECIFY_INIT_DIR is non-empty. Echoes the validated absolute
-# project root, or prints an error and returns 1. Strict by design: the path
-# must exist and contain .specify/, with no silent fallback to cwd or the
-# script-location default (which would silently write to the wrong project).
+# Precondition: $env:SPECIFY_INIT_DIR is set. Returns the validated project root,
+# or writes an error and exits 1 unless -ReturnNullOnError is set. Strict by
+# design: the path must exist and
+# contain .specify/, with no silent fallback. (An empty string is falsy, so the
+# caller's `if ($env:SPECIFY_INIT_DIR)` guard treats empty as unset.)
 #
 # This is the single resolver: bundled extensions inherit it by sourcing core
 # (e.g. the git extension's create-new-feature-branch) rather than duplicating it.
-resolve_specify_init_dir() {
-    local init_root
-    # Normalize: relative paths resolve against $(pwd); a trailing slash collapses.
-    # CDPATH="" so a relative value cannot be resolved against the caller's CDPATH
-    # (which would also echo to stdout and corrupt the captured path).
-    if ! init_root="$(CDPATH="" cd -- "$SPECIFY_INIT_DIR" 2>/dev/null && pwd)"; then
-        echo "ERROR: SPECIFY_INIT_DIR does not point to an existing directory: $SPECIFY_INIT_DIR" >&2
-        return 1
-    fi
-    if [[ ! -d "$init_root/.specify" ]]; then
-        echo "ERROR: SPECIFY_INIT_DIR is not a Spec Kit project (no .specify/ directory): $init_root" >&2
-        return 1
-    fi
-    printf '%s\n' "$init_root"
+function Resolve-SpecifyInitDir {
+    param([switch]$ReturnNullOnError)
+
+    $initDir = $env:SPECIFY_INIT_DIR
+    # Normalize: relative paths resolve against the current directory.
+    if (-not [System.IO.Path]::IsPathRooted($initDir)) {
+        $initDir = Join-Path (Get-Location).Path $initDir
+    }
+    $resolved = Resolve-Path -LiteralPath $initDir -ErrorAction SilentlyContinue
+    # Resolve-Path also succeeds for files, so check the resolved path is a
+    # directory; otherwise a file value would slip through to the less accurate
+    # "not a Spec Kit project" error below.
+    if (-not $resolved -or -not (Test-Path -LiteralPath $resolved.Path -PathType Container)) {
+        [Console]::Error.WriteLine("ERROR: SPECIFY_INIT_DIR does not point to an existing directory: $($env:SPECIFY_INIT_DIR)")
+        if ($ReturnNullOnError) { return $null }
+        exit 1
+    }
+    # Resolve-Path echoes back any trailing separator from the input; trim it so
+    # the returned root matches the bash resolver, whose `cd && pwd` never yields
+    # one. TrimEnd (not [Path]::TrimEndingDirectorySeparator, which is .NET Core
+    # only) keeps this working on Windows PowerShell 5.1 / .NET Framework, as
+    # Get-FeaturePathsEnv already does below. Unlike a bare TrimEnd, the
+    # GetPathRoot check preserves a path that *is* its own root ('C:\' must not
+    # become 'C:', which every later API re-resolves against the current
+    # directory instead of the drive root). No-op on a path with no trailing
+    # separator.
+    $initRoot = $resolved.Path.TrimEnd('/', '\')
+    if ($initRoot.Length -lt [System.IO.Path]::GetPathRoot($resolved.Path).Length) {
+        $initRoot = $resolved.Path
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $initRoot '.specify') -PathType Container)) {
+        [Console]::Error.WriteLine("ERROR: SPECIFY_INIT_DIR is not a Spec Kit project (no .specify/ directory): $initRoot")
+        if ($ReturnNullOnError) { return $null }
+        exit 1
+    }
+    return $initRoot
 }
 
 # Get repository root, prioritizing .specify directory
 # This prevents using a parent repository when spec-kit is initialized in a subdirectory
-get_repo_root() {
-    # Explicit project override wins (see resolve_specify_init_dir).
-    if [[ -n "${SPECIFY_INIT_DIR:-}" ]]; then
-        resolve_specify_init_dir
-        return
-    fi
+function Get-RepoRoot {
+    param([switch]$ReturnNullOnError)
+
+    # Explicit project override wins (see Resolve-SpecifyInitDir).
+    if ($env:SPECIFY_INIT_DIR) {
+        return (Resolve-SpecifyInitDir -ReturnNullOnError:$ReturnNullOnError)
+    }
 
     # First, look for .specify directory (spec-kit's own marker)
-    local specify_root
-    if specify_root=$(find_specify_root); then
-        echo "$specify_root"
-        return
-    fi
+    $specifyRoot = Find-SpecifyRoot
+    if ($specifyRoot) {
+        return $specifyRoot
+    }
 
     # Final fallback to script location
-    local script_dir="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    (cd "$script_dir/../../.." && pwd)
+    # Use -LiteralPath to handle paths with wildcard characters
+    return (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../../..")).Path
 }
 
-# Get current feature name from explicit state only.
-# Returns the feature identifier or empty string if none is set.
-# Feature state is set by SPECIFY_FEATURE (from create-new-feature or
-# the git extension) or implicitly via .specify/feature.json.
-get_current_branch() {
-    if [[ -n "${SPECIFY_FEATURE:-}" ]]; then
-        echo "$SPECIFY_FEATURE"
-        return
-    fi
+function Get-CurrentBranch {
+    # Return feature name from explicit state only.
+    # Feature state is set by SPECIFY_FEATURE (from create-new-feature or
+    # the git extension) or implicitly via .specify/feature.json.
+    if ($env:SPECIFY_FEATURE) {
+        return $env:SPECIFY_FEATURE
+    }
 
-    # No explicit feature set — caller must handle this via feature.json
-    # in get_feature_paths(). Return empty to signal "unknown".
-    echo ""
+    # No explicit feature set - return empty to signal "unknown".
+    return ""
 }
 
-# Safely read .specify/feature.json's "feature_directory" value.
-# Prints the raw value (possibly relative) to stdout, or empty string if the file
-# is missing, unparseable, or does not contain the key. Always returns 0 so callers
-# under `set -e` cannot be aborted by parser failure.
-# Parser order mirrors the historical get_feature_paths behavior: jq -> python3 -> grep/sed.
-read_feature_json_feature_directory() {
-    local repo_root="$1"
-    local fj="$repo_root/.specify/feature.json"
-    [[ -f "$fj" ]] || { printf '%s' ''; return 0; }
 
-    # Try parsers in order (jq -> python3 -> grep/sed), falling through on
-    # failure. Selection is by *parse success*, not mere availability: on
-    # Windows `python3` commonly resolves to the Microsoft Store App Execution
-    # Alias stub, which passes `command -v` but fails at runtime (exit 49), so
-    # an availability-gated `elif` would pick python3, swallow its failure, and
-    # never reach the grep/sed fallback -- leaving feature.json unreadable even
-    # though it is valid (issue #3304).
-    local _fd=''
-    if command -v jq >/dev/null 2>&1; then
-        if ! _fd=$(jq -r '.feature_directory // empty' "$fj" 2>/dev/null); then
-            _fd=''
-        fi
-    fi
-    if [[ -z "$_fd" ]] && command -v python3 >/dev/null 2>&1; then
-        # Use Python so pretty-printed/multi-line JSON still parses correctly.
-        if ! _fd=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); v=d.get('feature_directory'); print(v if v else '')" "$fj" 2>/dev/null); then
-            _fd=''
-        fi
-    fi
-    if [[ -z "$_fd" ]]; then
-        # Last-resort single-line grep/sed fallback. The `|| true` guards against
-        # grep returning 1 (no match) aborting under `set -e` / `pipefail`.
-        _fd=$( { grep -E '"feature_directory"[[:space:]]*:' "$fj" 2>/dev/null || true; } \
-            | head -n 1 \
-            | sed -E 's/^[^:]*:[[:space:]]*"([^"]*)".*$/\1/' )
-    fi
-
-    printf '%s' "$_fd"
-    return 0
-}
 
 # Persist a feature_directory value to .specify/feature.json.
 # Writes only when the file is missing or the value differs from what's stored.
-# Accepts the raw (possibly relative) path — callers should pass the original
-# user-supplied value, not the normalized absolute path.
-_persist_feature_json() {
-    local repo_root="$1"
-    local feature_dir_value="$2"
-    local fj="$repo_root/.specify/feature.json"
+function Save-FeatureJson {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$FeatureDirectory
+    )
 
-    # Strip repo_root prefix if the value is absolute and under repo_root
-    if [[ "$feature_dir_value" == "$repo_root/"* ]]; then
-        feature_dir_value="${feature_dir_value#"$repo_root/"}"
-    fi
+    # Strip repo root prefix if the value is absolute and under repo root.
+    # Use case-insensitive comparison on Windows only (case-sensitive filesystems elsewhere).
+    $prefix = $RepoRoot + [System.IO.Path]::DirectorySeparatorChar
+    if ($null -ne $IsWindows) { $onWin = $IsWindows } else { $onWin = $true }
+    if ($onWin) {
+        $cmp = [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        $cmp = [System.StringComparison]::Ordinal
+    }
+    if ($FeatureDirectory.StartsWith($prefix, $cmp)) {
+        $FeatureDirectory = $FeatureDirectory.Substring($prefix.Length)
+    }
 
-    # Read current value (if any) and skip write when unchanged
-    local current_val
-    current_val=$(read_feature_json_feature_directory "$repo_root")
-    if [[ "$current_val" == "$feature_dir_value" ]]; then
-        return 0
-    fi
+    $fjPath = Join-Path (Join-Path $RepoRoot '.specify') 'feature.json'
+
+    # Read current value and skip write when unchanged
+    if (Test-Path -LiteralPath $fjPath -PathType Leaf) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($fjPath, [System.Text.Encoding]::UTF8)
+            $cfg = $raw | ConvertFrom-Json
+            if ($cfg.feature_directory -eq $FeatureDirectory) {
+                return
+            }
+        } catch {
+            # File is corrupt or unreadable - overwrite it
+        }
+    }
 
     # Ensure .specify/ directory exists
-    mkdir -p "$repo_root/.specify"
+    $specifyDir = Join-Path $RepoRoot '.specify'
+    if (-not (Test-Path -LiteralPath $specifyDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $specifyDir -Force | Out-Null
+    }
 
-    # Write feature.json — prefer jq for safe JSON, fall back to printf
-    if command -v jq >/dev/null 2>&1; then
-        jq -cn --arg fd "$feature_dir_value" '{feature_directory:$fd}' > "$fj"
-    else
-        printf '{"feature_directory":"%s"}\n' "$(json_escape "$feature_dir_value")" > "$fj"
-    fi
+    # Write feature.json
+    $json = @{ feature_directory = $FeatureDirectory } | ConvertTo-Json -Compress
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($fjPath, $json, $utf8NoBom)
 }
 
-get_feature_paths() {
-    # Read-only callers (e.g. check-prerequisites.sh --paths-only) pass
-    # --no-persist so pure path resolution never writes .specify/feature.json,
-    # which would dirty the working tree or overwrite a pinned value (issue #3025).
-    local no_persist=false
-    if [[ "${1:-}" == "--no-persist" ]]; then
-        no_persist=true
-        shift
-    fi
-    # SPECIFY_FEATURE_NO_PERSIST is the environment-level equivalent of --no-persist,
+function Get-FeaturePathsEnv {
+    # Read-only callers (e.g. check-prerequisites.ps1 -PathsOnly) pass -NoPersist
+    # so pure path resolution never writes .specify/feature.json, which would
+    # dirty the working tree or overwrite a pinned value (issue #3025).
+    param(
+        [switch]$NoPersist,
+        [switch]$ReturnNullOnError
+    )
+
+    # SPECIFY_FEATURE_NO_PERSIST is the environment-level equivalent of -NoPersist,
     # letting an orchestrator (multi-agent runner, CI matrix) guarantee that no
     # script invocation in the process tree writes .specify/feature.json, even
-    # scripts that don't pass --no-persist themselves (#4128).
-    if [[ "${SPECIFY_FEATURE_NO_PERSIST:-}" == "1" || "${SPECIFY_FEATURE_NO_PERSIST:-}" == "true" ]]; then
-        no_persist=true
-    fi
+    # scripts that don't pass -NoPersist themselves (#4128).
+    $noPersist = [bool]$NoPersist -or $env:SPECIFY_FEATURE_NO_PERSIST -eq '1' -or $env:SPECIFY_FEATURE_NO_PERSIST -eq 'true'
 
-    # Split decl/assignment so a SPECIFY_INIT_DIR validation failure in
-    # get_repo_root propagates as a hard error instead of being masked by `local`.
-    local repo_root
-    repo_root=$(get_repo_root) || return 1
-    local current_branch
-    current_branch=$(get_current_branch)
+    $repoRoot = Get-RepoRoot -ReturnNullOnError:$ReturnNullOnError
+    if (-not $repoRoot) { return $null }
+    $currentBranch = Get-CurrentBranch
 
     # Resolve feature directory.  Priority:
     #   1. SPECIFY_FEATURE_DIRECTORY env var (explicit override)
     #   2. .specify/feature.json "feature_directory" key (persisted by specify command)
-    #   3. Error — no feature context available
-    local feature_dir
-    if [[ -n "${SPECIFY_FEATURE_DIRECTORY:-}" ]]; then
-        feature_dir="$SPECIFY_FEATURE_DIRECTORY"
+    #   3. Error - no feature context available
+    $featureJson = Join-Path $repoRoot '.specify/feature.json'
+    if ($env:SPECIFY_FEATURE_DIRECTORY) {
+        $featureDir = $env:SPECIFY_FEATURE_DIRECTORY
         # Normalize relative paths to absolute under repo root
-        [[ "$feature_dir" != /* ]] && feature_dir="$repo_root/$feature_dir"
+        if (-not [System.IO.Path]::IsPathRooted($featureDir)) {
+            $featureDir = Join-Path $repoRoot $featureDir
+        }
         # Persist to feature.json so future sessions without the env var still
-        # work — unless the caller opted out for read-only resolution (#3025).
-        if [[ "$no_persist" != true ]]; then
-            _persist_feature_json "$repo_root" "$SPECIFY_FEATURE_DIRECTORY"
-        fi
-    elif [[ -f "$repo_root/.specify/feature.json" ]]; then
-        local _fd
-        _fd=$(read_feature_json_feature_directory "$repo_root")
-        if [[ -n "$_fd" ]]; then
-            feature_dir="$_fd"
+        # work - unless the caller opted out for read-only resolution (#3025).
+        if (-not $noPersist) {
+            Save-FeatureJson -RepoRoot $repoRoot -FeatureDirectory $env:SPECIFY_FEATURE_DIRECTORY
+        }
+    } elseif (Test-Path -LiteralPath $featureJson) {
+        $featureJsonRaw = [System.IO.File]::ReadAllText($featureJson, [System.Text.Encoding]::UTF8)
+        try {
+            $featureConfig = $featureJsonRaw | ConvertFrom-Json
+        } catch {
+            [Console]::Error.WriteLine("ERROR: Feature directory not found. Set SPECIFY_FEATURE_DIRECTORY or ensure .specify/feature.json contains feature_directory.")
+            if ($ReturnNullOnError) { return $null }
+            exit 1
+        }
+        if ($featureConfig.feature_directory) {
+            $featureDir = $featureConfig.feature_directory
             # Normalize relative paths to absolute under repo root
-            [[ "$feature_dir" != /* ]] && feature_dir="$repo_root/$feature_dir"
-        else
-            echo "ERROR: Feature directory not found. Set SPECIFY_FEATURE_DIRECTORY or ensure .specify/feature.json contains feature_directory." >&2
-            return 1
-        fi
-    else
-        echo "ERROR: Feature directory not found. Set SPECIFY_FEATURE_DIRECTORY or run the specify command to create .specify/feature.json." >&2
-        return 1
-    fi
+            if (-not [System.IO.Path]::IsPathRooted($featureDir)) {
+                $featureDir = Join-Path $repoRoot $featureDir
+            }
+        } else {
+            [Console]::Error.WriteLine("ERROR: Feature directory not found. Set SPECIFY_FEATURE_DIRECTORY or ensure .specify/feature.json contains feature_directory.")
+            if ($ReturnNullOnError) { return $null }
+            exit 1
+        }
+    } else {
+        [Console]::Error.WriteLine("ERROR: Feature directory not found. Set SPECIFY_FEATURE_DIRECTORY or run the specify command to create .specify/feature.json.")
+        if ($ReturnNullOnError) { return $null }
+        exit 1
+    }
 
     # When no branch context exists (no SPECIFY_FEATURE, feature resolved via
     # SPECIFY_FEATURE_DIRECTORY or feature.json), fall back to the feature
     # directory basename so CURRENT_BRANCH is a usable identifier rather than
     # an empty, misleading value (issue #3026).
-    if [[ -z "$current_branch" ]]; then
-        local feature_dir_trimmed="${feature_dir%/}"
-        current_branch="${feature_dir_trimmed##*/}"
-    fi
+    if (-not $currentBranch) {
+        # TrimEnd (not [Path]::TrimEndingDirectorySeparator, which is .NET Core
+        # only) keeps this working on Windows PowerShell 5.1 / .NET Framework.
+        $featureDirTrimmed = $featureDir.TrimEnd('/', '\')
+        $currentBranch = Split-Path -Leaf $featureDirTrimmed
+    }
 
-    # Use printf '%q' to safely quote values, preventing shell injection
-    # via crafted branch names or paths containing special characters
-    printf 'REPO_ROOT=%q\n' "$repo_root"
-    printf 'CURRENT_BRANCH=%q\n' "$current_branch"
-    printf 'FEATURE_DIR=%q\n' "$feature_dir"
-    printf 'FEATURE_SPEC=%q\n' "$feature_dir/spec.md"
-    printf 'IMPL_PLAN=%q\n' "$feature_dir/plan.md"
-    printf 'TASKS=%q\n' "$feature_dir/tasks.md"
-    printf 'RESEARCH=%q\n' "$feature_dir/research.md"
-    printf 'DATA_MODEL=%q\n' "$feature_dir/data-model.md"
-    printf 'QUICKSTART=%q\n' "$feature_dir/quickstart.md"
-    printf 'CONTRACTS_DIR=%q\n' "$feature_dir/contracts"
+    [PSCustomObject]@{
+        REPO_ROOT     = $repoRoot
+        CURRENT_BRANCH = $currentBranch
+        FEATURE_DIR   = $featureDir
+        FEATURE_SPEC  = Join-Path $featureDir 'spec.md'
+        IMPL_PLAN     = Join-Path $featureDir 'plan.md'
+        TASKS         = Join-Path $featureDir 'tasks.md'
+        RESEARCH      = Join-Path $featureDir 'research.md'
+        DATA_MODEL    = Join-Path $featureDir 'data-model.md'
+        QUICKSTART    = Join-Path $featureDir 'quickstart.md'
+        CONTRACTS_DIR = Join-Path $featureDir 'contracts'
+    }
 }
 
-# Check if jq is available for safe JSON construction
-has_jq() {
-    command -v jq >/dev/null 2>&1
+function Test-FileExists {
+    param([string]$Path, [string]$Description)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        Write-Output "  [OK] $Description"
+        return $true
+    } else {
+        Write-Output "  [FAIL] $Description"
+        return $false
+    }
 }
 
-get_invoke_separator() {
-    local repo_root="${1:-$(get_repo_root)}"
-    if [[ "${_SPECIFY_INVOKE_SEPARATOR_CACHE_REPO_ROOT:-}" == "$repo_root" && -n "${_SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE:-}" ]]; then
-        printf '%s\n' "$_SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE"
-        return 0
-    fi
+function Test-DirHasFiles {
+    param([string]$Path, [string]$Description)
+    # A directory counts as non-empty when Get-ChildItem returns any entry
+    # (files or subdirectories) -- matching the JSON contracts checks in
+    # check-prerequisites.ps1 / setup-tasks.ps1, and treating a directory whose
+    # only contents are subdirectories (e.g. contracts/v1/openapi.yaml) as
+    # non-empty like bash check_dir. Filtering out subdirectories would
+    # mis-report such a directory as empty.
+    if ((Test-Path -LiteralPath $Path -PathType Container) -and (Get-ChildItem -LiteralPath $Path -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Write-Output "  [OK] $Description"
+        return $true
+    } else {
+        Write-Output "  [FAIL] $Description"
+        return $false
+    }
+}
 
-    local integration_json="$repo_root/.specify/integration.json"
-    local separator="."
-    local parsed=0
+# Escape non-ASCII so the JSON reads the same under any console output code page.
+function ConvertTo-AsciiJson {
+    param([Parameter(Mandatory = $true, ValueFromPipeline = $true)]$InputObject)
+    $json = $InputObject | ConvertTo-Json -Compress
+    return [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+}
 
-    if [[ -f "$integration_json" ]]; then
-        # Try parsers in order (jq -> python3 -> awk), falling through on
-        # failure. Selection is by *parse success*, not mere availability: on
-        # Windows `python3` commonly resolves to the Microsoft Store App
-        # Execution Alias stub, which passes `command -v` but fails at runtime
-        # (exit 49). An availability-gated branch would pick python3, swallow
-        # its failure, and — because this function historically had no text
-        # fallback — silently return "." even for `-`-separator integrations
-        # (e.g. forge, cline), yielding wrong command hints (issue #3304).
-        if command -v jq >/dev/null 2>&1; then
-            local jq_separator
-            if jq_separator=$(jq -r '(.default_integration // .integration // "") as $k | if $k == "" then "." else (.integration_settings[$k].invoke_separator // ".") end' "$integration_json" 2>/dev/null); then
-                case "$jq_separator" in
-                    "."|"-") separator="$jq_separator"; parsed=1 ;;
-                esac
-            fi
-        fi
+function Get-InvokeSeparator {
+    param([string]$RepoRoot = (Get-RepoRoot))
 
-        if [[ "$parsed" -eq 0 ]] && command -v python3 >/dev/null 2>&1; then
-            local py_separator
-            if py_separator=$(python3 - "$integration_json" <<'PY' 2>/dev/null
-import json
-import sys
+    if ($null -eq $script:SpecKitInvokeSeparatorCache) {
+        $script:SpecKitInvokeSeparatorCache = @{}
+    }
+    if ($script:SpecKitInvokeSeparatorCache.ContainsKey($RepoRoot)) {
+        return $script:SpecKitInvokeSeparatorCache[$RepoRoot]
+    }
 
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        state = json.load(fh)
-    key = state.get("default_integration") or state.get("integration") or ""
-    settings = state.get("integration_settings")
-    separator = "."
-    if isinstance(key, str) and isinstance(settings, dict):
-        entry = settings.get(key)
-        if isinstance(entry, dict) and entry.get("invoke_separator") in {".", "-"}:
-            separator = entry["invoke_separator"]
-    print(separator)
-except Exception:
-    sys.exit(1)
-PY
-); then
-                case "$py_separator" in
-                    "."|"-") separator="$py_separator"; parsed=1 ;;
-                esac
-            fi
-        fi
-
-        if [[ "$parsed" -eq 0 ]]; then
-            # Last-resort text fallback for environments with neither jq nor a
-            # working python3 (e.g. stock Windows + Git Bash). Reads the active
-            # integration key (default_integration, else integration) and its
-            # invoke_separator from within the integration_settings object.
-            # Handles both pretty-printed (the written form) and compact JSON.
-            # Accumulate all lines into one buffer in END rather than using
-            # gawk-only whole-file slurp (RS="^$"), so this stays portable to
-            # the BSD awk on macOS.
-            local awk_separator
-            awk_separator=$(awk '
-                function keyval(d, name,   v) {
-                    if (match(d, "\"" name "\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*\"")) {
-                        v=substr(d,RSTART,RLENGTH); sub(/^.*:[ \t\r\n]*"/,"",v); sub(/"$/,"",v); return v
+    $separator = '.'
+    $integrationJson = Join-Path $RepoRoot '.specify/integration.json'
+    if (Test-Path -LiteralPath $integrationJson -PathType Leaf) {
+        try {
+            $state = Get-Content -LiteralPath $integrationJson -Raw | ConvertFrom-Json
+            $key = if ($state.default_integration) { [string]$state.default_integration } elseif ($state.integration) { [string]$state.integration } else { '' }
+            if ($key -and $state.integration_settings) {
+                $settingProperty = $state.integration_settings.PSObject.Properties[$key]
+                if ($settingProperty) {
+                    $setting = $settingProperty.Value
+                    if ($setting -and ($setting.invoke_separator -eq '.' -or $setting.invoke_separator -eq '-')) {
+                        $separator = [string]$setting.invoke_separator
                     }
-                    return ""
                 }
-                { doc = doc $0 "\n" }
-                END {
-                    key=keyval(doc,"default_integration"); if (key=="") key=keyval(doc,"integration")
-                    sep="."
-                    if (key!="") {
-                        settings=doc
-                        if (match(doc, /"integration_settings"[ \t\r\n]*:[ \t\r\n]*[{]/)) {
-                            settings=substr(doc, RSTART+RLENGTH-1)
-                        }
-                        if (match(settings, "\"" key "\"[ \t\r\n]*:[ \t\r\n]*[{]")) {
-                            start=RSTART+RLENGTH-1
-                            depth=0
-                            obj=""
-                            for (i=start; i<=length(settings); i++) {
-                                c=substr(settings,i,1)
-                                obj=obj c
-                                if (c=="{") depth++
-                                else if (c=="}") { depth--; if (depth==0) break }
-                            }
-                            if (match(obj, /"invoke_separator"[ \t\r\n]*:[ \t\r\n]*"[-.]"/)) {
-                                tok=substr(obj,RSTART,RLENGTH); s=substr(tok,length(tok)-1,1)
-                                if (s=="." || s=="-") sep=s
-                            }
-                        }
-                    }
-                    print sep
-                }
-            ' "$integration_json" 2>/dev/null)
-            case "$awk_separator" in
-                "."|"-") separator="$awk_separator" ;;
-            esac
-        fi
-    fi
+            }
+        } catch {
+            $separator = '.'
+        }
+    }
 
-    _SPECIFY_INVOKE_SEPARATOR_CACHE_REPO_ROOT="$repo_root"
-    _SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE="$separator"
-    printf '%s\n' "$separator"
+    $script:SpecKitInvokeSeparatorCache[$RepoRoot] = $separator
+    return $separator
 }
 
-format_speckit_command() {
-    local command_name="$1"
-    local repo_root="${2:-$(get_repo_root)}"
-    local separator
-    if [[ "${_SPECIFY_INVOKE_SEPARATOR_CACHE_REPO_ROOT:-}" == "$repo_root" && -n "${_SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE:-}" ]]; then
-        separator="$_SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE"
-    else
-        separator=$(get_invoke_separator "$repo_root")
-        _SPECIFY_INVOKE_SEPARATOR_CACHE_REPO_ROOT="$repo_root"
-        _SPECIFY_INVOKE_SEPARATOR_CACHE_VALUE="$separator"
-    fi
+function Format-SpecKitCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$CommandName,
+        [string]$RepoRoot = (Get-RepoRoot)
+    )
 
-    command_name="${command_name#/}"
-    command_name="${command_name#speckit.}"
-    command_name="${command_name#speckit-}"
-    command_name="${command_name//./$separator}"
+    $separator = Get-InvokeSeparator -RepoRoot $RepoRoot
+    $name = $CommandName.TrimStart('/')
+    if ($name.StartsWith('speckit.')) {
+        $name = $name.Substring(8)
+    } elseif ($name.StartsWith('speckit-')) {
+        $name = $name.Substring(8)
+    }
+    $name = $name -replace '\.', $separator
 
-    printf '/speckit%s%s\n' "$separator" "$command_name"
+    return "/speckit$separator$name"
 }
 
-# Escape a string for safe embedding in a JSON value (fallback when jq is unavailable).
-# Handles backslash, double-quote, and JSON-required control character escapes (RFC 8259).
-json_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\t'/\\t}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\b'/\\b}"
-    s="${s//$'\f'/\\f}"
-    # Escape any remaining U+0001-U+001F control characters as \uXXXX.
-    # (U+0000/NUL cannot appear in bash strings and is excluded.)
-    # LC_ALL=C ensures ${#s} counts bytes and ${s:$i:1} yields single bytes,
-    # so multi-byte UTF-8 sequences (first byte >= 0xC0) pass through intact.
-    local LC_ALL=C
-    local i char code
-    for (( i=0; i<${#s}; i++ )); do
-        char="${s:$i:1}"
-        printf -v code '%d' "'$char" 2>/dev/null || code=256
-        if (( code >= 1 && code <= 31 )); then
-            printf '\\u%04x' "$code"
-        else
-            printf '%s' "$char"
-        fi
-    done
-}
-
-check_file() { [[ -f "$1" ]] && echo "  ✓ $2" || echo "  ✗ $2"; }
-check_dir() { [[ -d "$1" && -n $(ls -A "$1" 2>/dev/null) ]] && echo "  ✓ $2" || echo "  ✗ $2"; }
-
-_python3_command() {
+# Find a usable Python 3 executable (python3, python, or py -3).
+# Returns the command/arguments as an array, or $null if none found.
+function Get-Python3Command {
     # SPECKIT_PYTHON_EXECUTABLE is the canonical override; SPECKIT_PYTHON is
     # kept as a deprecated fallback (still used by update-agent-context.sh).
-    local override="${SPECKIT_PYTHON_EXECUTABLE:-${SPECKIT_PYTHON:-}}"
-    if [[ -n "$override" ]] && command -v "$override" >/dev/null 2>&1 &&
-        "$override" -c 'import sys; raise SystemExit(sys.version_info.major != 3)' >/dev/null 2>&1 &&
-        "$override" -c 'import yaml' >/dev/null 2>&1; then
-        printf '%s\n' "$override"
-    elif command -v python3 >/dev/null 2>&1 &&
-        python3 -c 'import sys; raise SystemExit(sys.version_info.major != 3)' >/dev/null 2>&1; then
-        printf '%s\n' "python3"
-    elif command -v python >/dev/null 2>&1 &&
-        python -c 'import sys; raise SystemExit(sys.version_info.major != 3)' >/dev/null 2>&1; then
-        printf '%s\n' "python"
-    elif command -v py >/dev/null 2>&1 &&
-        py -3 -c 'import sys' >/dev/null 2>&1; then
-        printf '%s\n' "py" "-3"
-    else
-        return 1
-    fi
+    $override = if ($env:SPECKIT_PYTHON_EXECUTABLE) { $env:SPECKIT_PYTHON_EXECUTABLE } else { $env:SPECKIT_PYTHON }
+    if ($override -and (Get-Command $override -ErrorAction SilentlyContinue)) {
+        $ver = & $override --version 2>&1
+        if ($ver -match 'Python 3') {
+            & $override -c 'import yaml' *> $null
+            if ($LASTEXITCODE -eq 0) { return @($override) }
+        }
+    }
+    if (Get-Command python3 -ErrorAction SilentlyContinue) { return @('python3') }
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        $ver = & python --version 2>&1
+        if ($ver -match 'Python 3') { return @('python') }
+    }
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        $ver = & py -3 --version 2>&1
+        if ($ver -match 'Python 3') { return @('py', '-3') }
+    }
+    return $null
 }
 
-_sorted_extension_ids() {
-    local ext_dir="$1"
-    local -a python_cmd=()
-    local _python_cmd_line
-    while IFS= read -r _python_cmd_line; do
-        python_cmd+=("$_python_cmd_line")
-    done < <(_python3_command)
-    if [ "${#python_cmd[@]}" -gt 0 ]; then
-        local py_stderr sorted_ids
-        py_stderr=$(mktemp)
-        if sorted_ids=$(SPECKIT_EXTENSIONS="$ext_dir" "${python_cmd[@]}" -c "
-import json, os, re, sys
-from pathlib import Path
+function Get-NormalizedPriority {
+    param($Value)
 
-root = Path(os.environ['SPECKIT_EXTENSIONS'])
-registered = {}
-registry = root / '.registry'
-if os.path.lexists(registry):
-    if not registry.is_file():
-        print('registry_invalid: not a regular file', file=sys.stderr)
-        sys.exit(1)
-    try:
-        data = json.loads(registry.read_text(encoding='utf-8'))
-    except Exception as exc:
-        print('registry_invalid: ' + str(exc), file=sys.stderr)
-        sys.exit(1)
-    if not isinstance(data, dict):
-        print('registry_invalid: root must be a mapping', file=sys.stderr)
-        sys.exit(1)
-    raw_extensions = data.get('extensions', {})
-    if not isinstance(raw_extensions, dict):
-        print('registry_invalid: extensions must be a mapping', file=sys.stderr)
-        sys.exit(1)
-    registered = raw_extensions
-
-def priority(value):
-    if isinstance(value, bool):
+    if ($Value -is [bool]) { return 10 }
+    if ($Value -is [string]) {
+        $integerText = $Value.Trim()
+        if ($integerText -cnotmatch '^[+-]?[0-9]+(?:_[0-9]+)*$') { return 10 }
+        $Value = $integerText.Replace('_', '')
+    }
+    try {
+        $parsedPriority = [System.Numerics.BigInteger]$Value
+    } catch {
         return 10
-    try:
-        parsed = int(value)
-        return parsed if parsed >= 1 else 10
-    except (TypeError, ValueError, OverflowError):
-        return 10
+    }
+    return $(if ($parsedPriority -ge 1) { $parsedPriority } else { 10 })
+}
 
-ranked = []
-for ext_id, meta in registered.items():
-    if isinstance(ext_id, str) and re.fullmatch(r'[a-z0-9-]+', ext_id) and isinstance(meta, dict) and bool(meta.get('enabled', True)):
-        ranked.append((priority(meta.get('priority')), ext_id))
-for path in root.iterdir():
-    if path.is_dir() and re.fullmatch(r'[a-z0-9-]+', path.name) and path.name not in registered:
-        ranked.append((10, path.name))
-for _, ext_id in sorted(ranked):
-    print(ext_id)
-" 2>"$py_stderr"); then
-            rm -f "$py_stderr"
-            printf '%s\n' "$sorted_ids"
-            return 0
-        else
-            echo "Error: invalid extension registry $ext_dir/.registry" >&2
-            rm -f "$py_stderr"
-            return 1
-        fi
-    fi
+function Get-SortedExtensionIds {
+    param([Parameter(Mandatory=$true)][string]$ExtensionsDir)
 
-    if [ -e "$ext_dir/.registry" ] || [ -L "$ext_dir/.registry" ]; then
-        if [ ! -f "$ext_dir/.registry" ] || [ ! -r "$ext_dir/.registry" ]; then
-            echo "Error: invalid extension registry $ext_dir/.registry" >&2
-            return 1
-        fi
-        echo "Error: Python 3 is required to honor the extension registry" >&2
-        return 2
-    fi
+    $registeredNames = @()
+    $ranked = @()
+    $registryFile = Join-Path $ExtensionsDir '.registry'
+    # Detect any filesystem entry at the registry path without following symlinks.
+    # Test-Path follows links and reports $false for a dangling symlink, so a
+    # broken .registry symlink would otherwise bypass this guard and let the
+    # directory scan below enable every on-disk extension. Enumerating the parent
+    # directory still observes a broken symlink as an entry.
+    $registryEntry = Get-ChildItem -LiteralPath $ExtensionsDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq '.registry' } |
+        Select-Object -First 1
+    if ($registryEntry) {
+        if (-not (Test-Path -LiteralPath $registryFile -PathType Leaf)) {
+            throw "Invalid extension registry ${registryFile}: not a regular file"
+        }
+        try {
+            $data = [System.IO.File]::ReadAllText($registryFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        } catch {
+            throw "Invalid extension registry ${registryFile}: $($_.Exception.Message)"
+        }
+        if ($null -eq $data -or $data -isnot [PSCustomObject]) {
+            throw "Invalid extension registry ${registryFile}: root must be a mapping"
+        }
+        $extensionsProperty = $data.PSObject.Properties['extensions']
+        if ($extensionsProperty) {
+            if ($extensionsProperty.Value -isnot [PSCustomObject]) {
+                throw "Invalid extension registry ${registryFile}: 'extensions' must be a mapping"
+            }
+            $extensions = $extensionsProperty.Value
+        } else {
+            $extensions = [PSCustomObject]@{}
+        }
+        $registeredNames = @($extensions.PSObject.Properties | ForEach-Object { $_.Name })
+        foreach ($entry in $extensions.PSObject.Properties) {
+            if ($entry.Name -cnotmatch '^[a-z0-9-]+$' -or $entry.Value -isnot [PSCustomObject]) {
+                continue
+            }
+            $enabledProperty = $entry.Value.PSObject.Properties['enabled']
+            if ($enabledProperty -and -not [bool]$enabledProperty.Value) { continue }
+            $priority = 10
+            $priorityProperty = $entry.Value.PSObject.Properties['priority']
+            if ($priorityProperty) {
+                $priority = Get-NormalizedPriority -Value $priorityProperty.Value
+            }
+            $ranked += [PSCustomObject]@{ Priority = $priority; Id = $entry.Name }
+        }
+    }
 
-    local ext extension_id
-    for ext in "$ext_dir"/*/; do
-        [ -d "$ext" ] || continue
-        extension_id=$(basename "$ext")
-        case "$extension_id" in *[!a-z0-9-]*) continue ;; esac
-        printf '%s\n' "$extension_id"
-    done
+    foreach ($directory in Get-ChildItem -LiteralPath $ExtensionsDir -Directory -ErrorAction SilentlyContinue) {
+        if ($directory.Name -cmatch '^[a-z0-9-]+$' -and $directory.Name -cnotin $registeredNames) {
+            $ranked += [PSCustomObject]@{ Priority = 10; Id = $directory.Name }
+        }
+    }
+    return $ranked | Sort-Object Priority, Id | ForEach-Object { $_.Id }
 }
 
 # Resolve a template name to a file path using the priority stack:
@@ -514,213 +437,217 @@ for _, ext_id in sorted(ranked):
 #   2. .specify/presets/<preset-id>/templates/ (sorted by priority from .registry)
 #   3. .specify/extensions/<ext-id>/templates/
 #   4. .specify/templates/ (core)
-resolve_template() {
-    local template_name="$1"
-    local repo_root="$2"
-    local base="$repo_root/.specify/templates"
+function Resolve-Template {
+    param(
+        [Parameter(Mandatory=$true)][string]$TemplateName,
+        [Parameter(Mandatory=$true)][string]$RepoRoot
+    )
 
-    case "$template_name" in ""|*[!a-z0-9-]*) return 1 ;; esac
+    if ($TemplateName -cnotmatch '^[a-z0-9-]+$') { return $null }
+
+    $base = Join-Path $RepoRoot '.specify/templates'
 
     # Priority 1: Project overrides
-    local override="$base/overrides/${template_name}.md"
-    [ -f "$override" ] && echo "$override" && return 0
+    $override = Join-Path $base "overrides/$TemplateName.md"
+    if (Test-Path -LiteralPath $override) { return $override }
 
     # Priority 2: Installed presets (sorted by priority from .registry)
-    local presets_dir="$repo_root/.specify/presets"
-    if [ -d "$presets_dir" ]; then
-        local registry_file="$presets_dir/.registry"
-        local -a python_cmd=()
-        local _python_cmd_line
-        while IFS= read -r _python_cmd_line; do
-            python_cmd+=("$_python_cmd_line")
-        done < <(_python3_command)
-        if [ -f "$registry_file" ] && [ "${#python_cmd[@]}" -gt 0 ]; then
-            # Read preset IDs sorted by priority (lower number = higher precedence).
-            # The python3 call is wrapped in an if-condition so that set -e does not
-            # abort the function when python3 exits non-zero (e.g. invalid JSON).
-            local sorted_presets=""
-            if sorted_presets=$(SPECKIT_REGISTRY="$registry_file" "${python_cmd[@]}" -c "
-import json, re, sys, os
-try:
-    with open(os.environ['SPECKIT_REGISTRY'], encoding='utf-8') as f:
-        data = json.load(f)
-    presets = data.get('presets', {})
-    def priority(meta):
-        if not isinstance(meta, dict) or isinstance(meta.get('priority'), bool):
-            return 10
-        try:
-            value = int(meta.get('priority', 10))
-            return value if value >= 1 else 10
-        except (TypeError, ValueError, OverflowError):
-            return 10
-    for pid, meta in sorted(presets.items(), key=lambda x: (priority(x[1]), x[0])):
-        if isinstance(meta, dict) and bool(meta.get('enabled', True)) and re.fullmatch(r'[a-z0-9-]+', pid):
-            print(pid)
-except Exception:
-    sys.exit(1)
-" 2>/dev/null); then
-                if [ -n "$sorted_presets" ]; then
-                    # python3 succeeded and returned preset IDs — search in priority order
-                    while IFS= read -r preset_id; do
-                        local candidate="$presets_dir/$preset_id/templates/${template_name}.md"
-                        [ -f "$candidate" ] && echo "$candidate" && return 0
-                        candidate="$presets_dir/$preset_id/${template_name}.md"
-                        [ -f "$candidate" ] && echo "$candidate" && return 0
-                    done <<< "$sorted_presets"
-                fi
-                # python3 succeeded but registry has no presets — nothing to search
-            else
-                # python3 failed (missing, or registry parse error) — fall back to unordered directory scan
-                for preset in "$presets_dir"/*/; do
-                    [ -d "$preset" ] || continue
-                    local candidate="$preset/templates/${template_name}.md"
-                    [ -f "$candidate" ] && echo "$candidate" && return 0
-                    candidate="$preset/${template_name}.md"
-                    [ -f "$candidate" ] && echo "$candidate" && return 0
-                done
-            fi
-        else
-            # Fallback: alphabetical directory order (no python3 available)
-            for preset in "$presets_dir"/*/; do
-                [ -d "$preset" ] || continue
-                local candidate="$preset/templates/${template_name}.md"
-                [ -f "$candidate" ] && echo "$candidate" && return 0
-                candidate="$preset/${template_name}.md"
-                [ -f "$candidate" ] && echo "$candidate" && return 0
-            done
-        fi
-    fi
+    $presetsDir = Join-Path $RepoRoot '.specify/presets'
+    if (Test-Path -LiteralPath $presetsDir) {
+        $registryFile = Join-Path $presetsDir '.registry'
+        $sortedPresets = @()
+        $registryParsed = $false
+        if (Test-Path -LiteralPath $registryFile) {
+            try {
+                $registryData = [System.IO.File]::ReadAllText($registryFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($null -eq $registryData -or $registryData -isnot [PSCustomObject]) {
+                    throw 'Registry root must be an object'
+                }
+                $presetsProperty = $registryData.PSObject.Properties['presets']
+                if ($presetsProperty) {
+                    $presets = $presetsProperty.Value
+                    if ($null -eq $presets -or $presets -isnot [PSCustomObject]) {
+                        throw 'Registry presets must be an object'
+                    }
+                    $presetEntries = @($presets.PSObject.Properties)
+                    $priorityFor = {
+                        param($Entry)
+                        if ($Entry.Value -is [PSCustomObject]) {
+                            $priorityProperty = $Entry.Value.PSObject.Properties['priority']
+                            if ($priorityProperty) {
+                                return Get-NormalizedPriority -Value $priorityProperty.Value
+                            }
+                        }
+                        return 10
+                    }
+                    $sortedPresets = $presetEntries |
+                        Where-Object { $_.Value -is [PSCustomObject] } |
+                        Where-Object {
+                            $enabled = $_.Value.PSObject.Properties['enabled']
+                            -not $enabled -or [bool]$enabled.Value
+                        } |
+                        Where-Object { $_.Name -cmatch '^[a-z0-9-]+$' } |
+                        Sort-Object @{ Expression = { & $priorityFor $_ } }, @{ Expression = { $_.Name } } |
+                        ForEach-Object { $_.Name }
+                }
+                $registryParsed = $true
+            } catch {
+                $registryParsed = $false
+            }
+        }
+
+        if ($registryParsed) {
+            foreach ($presetId in $sortedPresets) {
+                $candidate = Join-Path $presetsDir "$presetId/templates/$TemplateName.md"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+                $candidate = Join-Path $presetsDir "$presetId/$TemplateName.md"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+            }
+        } else {
+            # Fallback: alphabetical directory order
+            foreach ($preset in Get-ChildItem -LiteralPath $presetsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.*' } | Sort-Object Name) {
+                $candidate = Join-Path $preset.FullName "templates/$TemplateName.md"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+                $candidate = Join-Path $preset.FullName "$TemplateName.md"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+            }
+        }
+    }
 
     # Priority 3: Extension-provided templates
-    local ext_dir="$repo_root/.specify/extensions"
-    if [ -d "$ext_dir" ]; then
-        local sorted_extensions=""
-        if ! sorted_extensions=$(_sorted_extension_ids "$ext_dir"); then
-            return 2
-        fi
-        while IFS= read -r extension_id; do
-            [ -n "$extension_id" ] || continue
-            local ext="$ext_dir/$extension_id"
-            local candidate="$ext/templates/${template_name}.md"
-            [ -f "$candidate" ] || candidate="$ext/${template_name}.md"
-            [ -f "$candidate" ] && echo "$candidate" && return 0
-        done <<< "$sorted_extensions"
-    fi
+    $extDir = Join-Path $RepoRoot '.specify/extensions'
+    if (Test-Path -LiteralPath $extDir) {
+        foreach ($extensionId in Get-SortedExtensionIds -ExtensionsDir $extDir) {
+            $candidate = Join-Path $extDir "$extensionId/templates/$TemplateName.md"
+            if (-not (Test-Path -LiteralPath $candidate)) {
+                $candidate = Join-Path $extDir "$extensionId/$TemplateName.md"
+            }
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
+    }
 
     # Priority 4: Core templates
-    local core="$base/${template_name}.md"
-    [ -f "$core" ] && echo "$core" && return 0
+    $core = Join-Path $base "$TemplateName.md"
+    if (Test-Path -LiteralPath $core) { return $core }
 
-    # Template not found in any location.
-    # Return 1 so callers can distinguish "not found" from "found".
-    # Callers running under set -e should use: TEMPLATE=$(resolve_template ...) || true
-    return 1
+    return $null
 }
 
 # Resolve a template name to composed content using composition strategies.
 # Reads strategy metadata from preset manifests and composes content
 # from multiple layers using prepend, append, or wrap strategies.
-#
-# Usage: CONTENT=$(resolve_template_content "template-name" "$REPO_ROOT")
-# Returns composed content string on stdout; exit code 1 if not found.
-resolve_template_content() {
-    local template_name="$1"
-    local repo_root="$2"
-    local base="$repo_root/.specify/templates"
+function Resolve-TemplateContent {
+    param(
+        [Parameter(Mandatory=$true)][string]$TemplateName,
+        [Parameter(Mandatory=$true)][string]$RepoRoot
+    )
 
-    case "$template_name" in ""|*[!a-z0-9-]*) return 1 ;; esac
+    if ($TemplateName -cnotmatch '^[a-z0-9-]+$') {
+        return $null
+    }
+
+    $base = Join-Path $RepoRoot '.specify/templates'
 
     # Collect all layers (highest priority first)
-    local -a layer_paths=()
-    local -a layer_strategies=()
-    local -a layer_selectors=()
-    local -a layer_presets=()
-    local section_engine
-    section_engine="$(dirname "${BASH_SOURCE[0]}")/markdown_sections.py"
-    [ -f "$section_engine" ] || section_engine="$(dirname "${BASH_SOURCE[0]}")/../../src/specify_cli/markdown_sections.py"
+    $layerPaths = @()
+    $layerStrategies = @()
+    $layerSelectors = @()
+    $layerPresets = @()
+    $sectionEngine = Join-Path $PSScriptRoot 'markdown_sections.py'
+    if (-not (Test-Path -LiteralPath $sectionEngine)) {
+        $sectionEngine = Join-Path $PSScriptRoot '../../src/specify_cli/markdown_sections.py'
+    }
 
     # Priority 1: Project overrides (always "replace")
-    local override="$base/overrides/${template_name}.md"
-    if [ -f "$override" ]; then
-        if ! cat "$override"; then
-            echo "Error: failed to read template layer $override" >&2
-            return 2
-        fi
-        return 0
-    fi
+    $override = Join-Path $base "overrides/$TemplateName.md"
+    if (Test-Path -LiteralPath $override) {
+        return [System.IO.File]::ReadAllText(
+            $override,
+            [System.Text.Encoding]::UTF8
+        )
+    }
 
-    local effective_base_found=false
+    $effectiveBaseFound = $false
 
     # Priority 2: Installed presets (sorted by priority from .registry)
-    local presets_dir="$repo_root/.specify/presets"
-    if [ -d "$presets_dir" ]; then
-        local registry_file="$presets_dir/.registry"
-        local sorted_presets=""
-        local registry_parsed=false
-        local -a python_cmd=()
-        local _python_cmd_line
-        while IFS= read -r _python_cmd_line; do
-            python_cmd+=("$_python_cmd_line")
-        done < <(_python3_command)
-        if [ -f "$registry_file" ] && [ "${#python_cmd[@]}" -gt 0 ]; then
-            if sorted_presets=$(SPECKIT_REGISTRY="$registry_file" "${python_cmd[@]}" -c "
-import json, re, sys, os
-try:
-    with open(os.environ['SPECKIT_REGISTRY'], encoding='utf-8') as f:
-        data = json.load(f)
-    presets = data.get('presets', {})
-    def priority(meta):
-        if not isinstance(meta, dict) or isinstance(meta.get('priority'), bool):
-            return 10
-        try:
-            value = int(meta.get('priority', 10))
-            return value if value >= 1 else 10
-        except (TypeError, ValueError, OverflowError):
-            return 10
-    for pid, meta in sorted(presets.items(), key=lambda x: (priority(x[1]), x[0])):
-        if isinstance(meta, dict) and bool(meta.get('enabled', True)) and re.fullmatch(r'[a-z0-9-]+', pid):
-            print(pid)
-except Exception:
-    sys.exit(1)
-" 2>/dev/null); then
-                registry_parsed=true
-            fi
-        fi
-        if [ "$registry_parsed" = false ]; then
-            for preset in "$presets_dir"/*/; do
-                [ -d "$preset" ] || continue
-                local fallback_id
-                fallback_id=$(basename "$preset")
-                case "$fallback_id" in *[!a-z0-9-]*) continue ;; esac
-                sorted_presets+="${sorted_presets:+$'\n'}$fallback_id"
-            done
-        fi
+    $presetsDir = Join-Path $RepoRoot '.specify/presets'
+    if (Test-Path -LiteralPath $presetsDir) {
+        $registryFile = Join-Path $presetsDir '.registry'
+        $sortedPresets = @()
+        $registryParsed = $false
+        if (Test-Path -LiteralPath $registryFile) {
+            try {
+                $registryData = [System.IO.File]::ReadAllText($registryFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($null -eq $registryData -or $registryData -isnot [PSCustomObject]) {
+                    throw 'Registry root must be an object'
+                }
+                $presetsProperty = $registryData.PSObject.Properties['presets']
+                if ($presetsProperty) {
+                    $presets = $presetsProperty.Value
+                    if ($null -eq $presets -or $presets -isnot [PSCustomObject]) {
+                        throw 'Registry presets must be an object'
+                    }
+                    $presetEntries = @($presets.PSObject.Properties)
+                    $priorityFor = {
+                        param($Entry)
+                        if ($Entry.Value -is [PSCustomObject]) {
+                            $priorityProperty = $Entry.Value.PSObject.Properties['priority']
+                            if ($priorityProperty) {
+                                return Get-NormalizedPriority -Value $priorityProperty.Value
+                            }
+                        }
+                        return 10
+                    }
+                    $sortedPresets = $presetEntries |
+                        Where-Object { $_.Value -is [PSCustomObject] } |
+                        Where-Object {
+                            $enabled = $_.Value.PSObject.Properties['enabled']
+                            -not $enabled -or [bool]$enabled.Value
+                        } |
+                        Where-Object { $_.Name -cmatch '^[a-z0-9-]+$' } |
+                        Sort-Object @{ Expression = { & $priorityFor $_ } }, @{ Expression = { $_.Name } } |
+                        ForEach-Object { $_.Name }
+                }
+                $registryParsed = $true
+            } catch {
+                $registryParsed = $false
+            }
+        }
 
-        if [ -n "$sorted_presets" ]; then
-            while IFS= read -r preset_id; do
-                local strategy="replace"
-                local selector=""
-                local manifest_file=""
-                local manifest="$presets_dir/$preset_id/preset.yml"
-                local manifest_declared=false
-                if [ -f "$manifest" ]; then
-                    if [ "${#python_cmd[@]}" -eq 0 ]; then
-                        echo "Error: Python 3 and PyYAML are required to resolve preset template composition" >&2
-                        return 2
-                    fi
-                    local result
-                    local py_stderr
-                    local parse_status
-                    py_stderr=$(mktemp)
-                    if result=$(SPECKIT_MANIFEST="$manifest" SPECKIT_TMPL="$template_name" SPECKIT_SECTION_ENGINE="$section_engine" "${python_cmd[@]}" -c "
-import sys, os, base64
+        if (-not $registryParsed) {
+            $sortedPresets = Get-ChildItem -LiteralPath $presetsDir -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -cmatch '^[a-z0-9-]+$' } |
+                Sort-Object Name |
+                ForEach-Object { $_.Name }
+        }
+
+        $pyCmd = @(Get-Python3Command)
+        foreach ($presetId in $sortedPresets) {
+                # Read strategy and file path from preset manifest
+                $strategy = 'replace'
+                $selector = ''
+                $manifestFilePath = ''
+                $manifestDeclared = $false
+                $manifest = Join-Path $presetsDir "$presetId/preset.yml"
+                if ((Test-Path -LiteralPath $manifest) -and -not $pyCmd) {
+                    throw "Python 3 and PyYAML are required to resolve preset template composition"
+                }
+                if (Test-Path -LiteralPath $manifest) {
+                    try {
+                        # Use Python to parse YAML manifest for strategy and file path
+                        $pyArgs = if ($pyCmd.Count -gt 1) { $pyCmd[1..($pyCmd.Count-1)] } else { @() }
+                        $pyStderrFile = [System.IO.Path]::GetTempFileName()
+                        $savedErrorActionPreference = $ErrorActionPreference
+                        try {
+                            $ErrorActionPreference = 'Continue'
+                            $stratResult = & $pyCmd[0] @pyArgs -c @"
+import sys, base64
 try:
     import yaml
 except ImportError:
-    print('yaml_missing', file=sys.stderr)
     sys.exit(2)
 try:
-    with open(os.environ['SPECKIT_MANIFEST'], encoding='utf-8') as f:
+    with open(sys.argv[1], encoding='utf-8') as f:
         data = yaml.safe_load(f)
     if not isinstance(data, dict):
         raise ValueError('manifest root must be a mapping')
@@ -758,214 +685,191 @@ try:
             raise ValueError('invalid manifest script strategy')
         if strategy == 'replace-section' or 'selector' in t:
             import runpy
-            engine = runpy.run_path(os.environ['SPECKIT_SECTION_ENGINE'])
+            engine = runpy.run_path(sys.argv[3])
             engine['validate_section_selector'](strategy, t.get('selector'), present='selector' in t)
     for t in templates:
-        if t.get('name') == os.environ['SPECKIT_TMPL'] and t.get('type', 'template') == 'template':
-            file_value = t.get('file', '')
+        if t.get('name') == sys.argv[2] and t.get('type', 'template') == 'template':
+            file_value = base64.b64encode(t.get('file', '').encode('utf-8')).decode('ascii')
             strategy = t.get('strategy', 'replace')
             selector = base64.b64encode(t.get('selector', '').encode('utf-8')).decode('ascii')
             print('found\t' + strategy + '\t' + file_value + '\t' + selector)
             sys.exit(0)
     print('absent\treplace\t')
 except Exception as exc:
-    print(f'manifest_invalid: {exc}', file=sys.stderr)
+    with open(sys.argv[4], 'w', encoding='utf-8') as err_out:
+        err_out.write(f'manifest_invalid: {exc}')
     sys.exit(3)
-" 2>"$py_stderr"); then
-                        parse_status=0
-                    else
-                        parse_status=$?
-                    fi
-                    if [ "$parse_status" -ne 0 ]; then
-                        if [ "$parse_status" -eq 2 ]; then
-                            echo "Error: PyYAML is required to resolve preset template composition" >&2
-                        else
-                            echo "Error: invalid preset manifest $manifest" >&2
-                            cat "$py_stderr" >&2
-                        fi
-                        rm -f "$py_stderr"
-                        return 2
-                    fi
-                    if [ -n "$result" ]; then
-                        local declaration
-                        IFS=$'\t' read -r declaration strategy manifest_file selector <<< "$result"
-                        [ "$declaration" = "found" ] && manifest_declared=true
-                        strategy=$(printf '%s' "$strategy" | tr '[:upper:]' '[:lower:]')
-                    fi
-                    rm -f "$py_stderr"
-                fi
-
-                local candidate=""
-                if [ -n "$manifest_file" ]; then
-                    case "$manifest_file" in
-                        /*|*../*) manifest_file="" ;;
-                    esac
-                fi
-                if [ -n "$manifest_file" ]; then
-                    local mf="$presets_dir/$preset_id/$manifest_file"
-                    [ -f "$mf" ] && candidate="$mf"
-                fi
-                if [ -z "$candidate" ] && [ "$manifest_declared" = false ]; then
-                    local cf="$presets_dir/$preset_id/templates/${template_name}.md"
-                    [ -f "$cf" ] && candidate="$cf"
-                    if [ -z "$candidate" ]; then
-                        cf="$presets_dir/$preset_id/${template_name}.md"
-                        [ -f "$cf" ] && candidate="$cf"
-                    fi
-                fi
-                if [ -n "$candidate" ]; then
-                    layer_paths+=("$candidate")
-                    layer_strategies+=("$strategy")
-                    layer_selectors+=("$selector")
-                    layer_presets+=("$preset_id")
-                    if [ "$strategy" = "replace" ]; then
-                        effective_base_found=true
+"@ $manifest $TemplateName $sectionEngine $pyStderrFile 2>$null
+                        } finally {
+                            $ErrorActionPreference = $savedErrorActionPreference
+                        }
+                        if ($LASTEXITCODE -ne 0) {
+                            if ($LASTEXITCODE -eq 2) {
+                                throw "PyYAML is required to resolve preset template composition"
+                            }
+                            $detail = [System.IO.File]::ReadAllText($pyStderrFile, [System.Text.Encoding]::UTF8)
+                            if (-not $detail) { $detail = "python exited with code $LASTEXITCODE" }
+                            throw "Invalid preset manifest ${manifest}: $detail"
+                        }
+                        if ($stratResult) {
+                            $parts = $stratResult.Trim() -split "`t", 4
+                            $manifestDeclared = $parts[0] -eq 'found'
+                            $strategy = $parts[1].ToLowerInvariant()
+                            if ($parts.Count -gt 2 -and $parts[2]) {
+                                $manifestFilePath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($parts[2]))
+                            }
+                            if ($parts.Count -gt 3) { $selector = $parts[3] }
+                        }
+                        Remove-Item -LiteralPath $pyStderrFile -Force -ErrorAction SilentlyContinue
+                    } catch {
+                        if ($pyStderrFile) { Remove-Item -LiteralPath $pyStderrFile -Force -ErrorAction SilentlyContinue }
+                        throw
+                    }
+                }
+                # Try manifest file path first, then convention path
+                $candidate = $null
+                if ($manifestFilePath) {
+                    # Reject absolute paths and parent traversal
+                    if ([System.IO.Path]::IsPathRooted($manifestFilePath) -or $manifestFilePath -match '\.\.[\\/]') {
+                        $manifestFilePath = ''
+                    }
+                }
+                if ($manifestFilePath) {
+                    $mf = Join-Path $presetsDir "$presetId/$manifestFilePath"
+                    if (Test-Path -LiteralPath $mf) { $candidate = $mf }
+                }
+                if (-not $candidate -and -not $manifestDeclared) {
+                    $cf = Join-Path $presetsDir "$presetId/templates/$TemplateName.md"
+                    if (Test-Path -LiteralPath $cf) { $candidate = $cf }
+                    if (-not $candidate) {
+                        $cf = Join-Path $presetsDir "$presetId/$TemplateName.md"
+                        if (Test-Path -LiteralPath $cf) { $candidate = $cf }
+                    }
+                }
+                if ($candidate) {
+                    $layerPaths += $candidate
+                    $layerStrategies += $strategy
+                    $layerSelectors += $selector
+                    $layerPresets += $presetId
+                    if ($strategy -eq 'replace') {
+                        $effectiveBaseFound = $true
                         break
-                    fi
-                fi
-            done <<< "$sorted_presets"
-        fi
-    fi
+                    }
+                }
+            }
+    }
 
     # Priority 3: Extension-provided templates (always "replace")
-    local ext_dir="$repo_root/.specify/extensions"
-    if [ "$effective_base_found" = false ] && [ -d "$ext_dir" ]; then
-        local sorted_extensions=""
-        if ! sorted_extensions=$(_sorted_extension_ids "$ext_dir"); then
-            return 2
-        fi
-        while IFS= read -r extension_id; do
-            [ -n "$extension_id" ] || continue
-            local ext="$ext_dir/$extension_id"
-            local candidate="$ext/templates/${template_name}.md"
-            [ -f "$candidate" ] || candidate="$ext/${template_name}.md"
-            if [ -f "$candidate" ]; then
-                layer_paths+=("$candidate")
-                layer_strategies+=("replace")
-                layer_selectors+=("")
-                layer_presets+=("$extension_id")
-                effective_base_found=true
+    $extDir = Join-Path $RepoRoot '.specify/extensions'
+    if (-not $effectiveBaseFound -and (Test-Path -LiteralPath $extDir)) {
+        foreach ($extensionId in Get-SortedExtensionIds -ExtensionsDir $extDir) {
+            $candidate = Join-Path $extDir "$extensionId/templates/$TemplateName.md"
+            if (-not (Test-Path -LiteralPath $candidate)) {
+                $candidate = Join-Path $extDir "$extensionId/$TemplateName.md"
+            }
+            if (Test-Path -LiteralPath $candidate) {
+                $layerPaths += $candidate
+                $layerStrategies += 'replace'
+                $layerSelectors += ''
+                $layerPresets += $extensionId
+                $effectiveBaseFound = $true
                 break
-            fi
-        done <<< "$sorted_extensions"
-    fi
+            }
+        }
+    }
 
     # Priority 4: Core templates (always "replace")
-    local core="$base/${template_name}.md"
-    if [ "$effective_base_found" = false ] && [ -f "$core" ]; then
-        layer_paths+=("$core")
-        layer_strategies+=("replace")
-        layer_selectors+=("")
-        layer_presets+=("core")
-    fi
+    $core = Join-Path $base "$TemplateName.md"
+    if (-not $effectiveBaseFound -and (Test-Path -LiteralPath $core)) {
+        $layerPaths += $core
+        $layerStrategies += 'replace'
+        $layerSelectors += ''
+        $layerPresets += 'core'
+    }
 
-    local count=${#layer_paths[@]}
-    [ "$count" -eq 0 ] && return 1
+    if ($layerPaths.Count -eq 0) { return $null }
+
+    # If the top (highest-priority) layer is replace, it wins entirely --
+    # lower layers are irrelevant regardless of their strategies.
+    if ($layerStrategies[0] -eq 'replace') {
+        return [System.IO.File]::ReadAllText($layerPaths[0], [System.Text.Encoding]::UTF8)
+    }
 
     # Check if any layer uses a non-replace strategy
-    local has_composition=false
-    for s in "${layer_strategies[@]}"; do
-        [ "$s" != "replace" ] && has_composition=true && break
-    done
+    $hasComposition = $false
+    foreach ($s in $layerStrategies) {
+        if ($s -ne 'replace') { $hasComposition = $true; break }
+    }
 
-    # If the top (highest-priority) layer is replace, it wins entirely —
-    # lower layers are irrelevant regardless of their strategies.
-    if [ "${layer_strategies[0]}" = "replace" ]; then
-        if ! cat "${layer_paths[0]}"; then
-            echo "Error: failed to read template layer ${layer_paths[0]}" >&2
-            return 2
-        fi
-        return 0
-    fi
-
-    if [ "$has_composition" = false ]; then
-        if ! cat "${layer_paths[0]}"; then
-            echo "Error: failed to read template layer ${layer_paths[0]}" >&2
-            return 2
-        fi
-        return 0
-    fi
+    if (-not $hasComposition) {
+        return [System.IO.File]::ReadAllText($layerPaths[0], [System.Text.Encoding]::UTF8)
+    }
 
     # Find the effective base: scan from highest priority (index 0) downward
     # to find the nearest replace layer. Only compose layers above that base.
-    local base_idx=-1
-    local i
-    for (( i=0; i<count; i++ )); do
-        if [ "${layer_strategies[$i]}" = "replace" ]; then
-            base_idx=$i
+    $baseIdx = -1
+    for ($i = 0; $i -lt $layerPaths.Count; $i++) {
+        if ($layerStrategies[$i] -eq 'replace') {
+            $baseIdx = $i
             break
-        fi
-    done
+        }
+    }
+    if ($baseIdx -lt 0) {
+        throw "Template '$TemplateName' has composing layers but no replace base"
+    }
 
-    if [ $base_idx -lt 0 ]; then
-        echo "Error: template '$template_name' has composing layers but no replace base" >&2
-        return 2
-    fi
+    $content = [System.IO.File]::ReadAllText(
+        $layerPaths[$baseIdx],
+        [System.Text.Encoding]::UTF8
+    )
 
-    # Read the base content; compose layers above the base (higher priority)
-    local content
-    if ! content=$(cat "${layer_paths[$base_idx]}"; status=$?; printf x; exit "$status"); then
-        echo "Error: failed to read template layer ${layer_paths[$base_idx]}" >&2
-        return 2
-    fi
-    content="${content%x}"
+    for ($i = $baseIdx - 1; $i -ge 0; $i--) {
+        $path = $layerPaths[$i]
+        $strat = $layerStrategies[$i]
+        $layerContent = [System.IO.File]::ReadAllText(
+            $path,
+            [System.Text.Encoding]::UTF8
+        )
 
-    for (( i=base_idx-1; i>=0; i-- )); do
-        local path="${layer_paths[$i]}"
-        local strat="${layer_strategies[$i]}"
-        local layer_content
-        # Preserve trailing newlines
-        if ! layer_content=$(cat "$path"; status=$?; printf x; exit "$status"); then
-            echo "Error: failed to read template layer $path" >&2
-            return 2
-        fi
-        layer_content="${layer_content%x}"
+        switch ($strat) {
+            'replace-section' {
+                $inputFile = [System.IO.Path]::GetTempFileName()
+                $outputFile = [System.IO.Path]::GetTempFileName()
+                $errorFile = [System.IO.Path]::GetTempFileName()
+                try {
+                    $utf8 = New-Object System.Text.UTF8Encoding($false)
+                    [System.IO.File]::WriteAllText($inputFile, $content, $utf8)
+                    $pyArgs = if ($pyCmd.Count -gt 1) { $pyCmd[1..($pyCmd.Count-1)] } else { @() }
+                    $savedErrorActionPreference = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        & $pyCmd[0] @pyArgs $sectionEngine `
+                            --preset $layerPresets[$i] --artifact $TemplateName `
+                            --input $inputFile --output $outputFile `
+                            --selector-base64 -- $layerSelectors[$i] $path 2>$errorFile
+                    } finally {
+                        $ErrorActionPreference = $savedErrorActionPreference
+                    }
+                    if ($LASTEXITCODE -ne 0) {
+                        throw [System.IO.File]::ReadAllText($errorFile, [System.Text.Encoding]::UTF8)
+                    }
+                    $content = [System.IO.File]::ReadAllText($outputFile, [System.Text.Encoding]::UTF8)
+                } finally {
+                    Remove-Item -LiteralPath $inputFile, $outputFile, $errorFile -Force
+                }
+            }
+            'replace' { $content = $layerContent }
+            'prepend' { $content = "$layerContent`n`n$content" }
+            'append'  { $content = "$content`n`n$layerContent" }
+            'wrap'    {
+                if (-not $layerContent.Contains('{CORE_TEMPLATE}')) {
+                    throw "Wrap strategy missing {CORE_TEMPLATE} placeholder"
+                }
+                $content = $layerContent.Replace('{CORE_TEMPLATE}', $content)
+            }
+            default { throw "Unknown strategy: $strat" }
+        }
+    }
 
-        case "$strat" in
-            replace-section)
-                if ! content=$(
-                    printf '%s' "$content" | "${python_cmd[@]}" "$section_engine" \
-                        --preset "${layer_presets[$i]}" --artifact "$template_name" \
-                        --selector-base64 -- "${layer_selectors[$i]}" "$path"
-                    status=$?; printf x; exit "$status"
-                ); then
-                    return 2
-                fi
-                content="${content%x}"
-                ;;
-            replace) content="$layer_content" ;;
-            prepend)
-                content=$(printf '%s\n\n%s' "$layer_content" "$content"; printf x)
-                content="${content%x}"
-                ;;
-            append)
-                content=$(printf '%s\n\n%s' "$content" "$layer_content"; printf x)
-                content="${content%x}"
-                ;;
-            wrap)
-                case "$layer_content" in
-                    *'{CORE_TEMPLATE}'*) ;;
-                    *) echo "Error: wrap strategy missing {CORE_TEMPLATE} placeholder" >&2; return 2 ;;
-                esac
-                # Consume the wrapper left to right instead of rewriting it in
-                # place. Rewriting re-scanned the string just modified, so base
-                # content holding a literal {CORE_TEMPLATE} reintroduced the
-                # token every pass and the loop never terminated. Advancing over
-                # ``rest`` bounds the work by the tokens in the original wrapper
-                # and leaves inserted content untouched, matching the single-pass
-                # semantics of .Replace()/.replace() in the PowerShell and Python
-                # ports.
-                local wrapped="" rest="$layer_content"
-                while [[ "$rest" == *'{CORE_TEMPLATE}'* ]]; do
-                    wrapped="${wrapped}${rest%%\{CORE_TEMPLATE\}*}${content}"
-                    rest="${rest#*\{CORE_TEMPLATE\}}"
-                done
-                content="${wrapped}${rest}"
-                ;;
-            *) echo "Error: unknown strategy '$strat'" >&2; return 2 ;;
-        esac
-    done
-
-    printf '%s' "$content"
-    return 0
+    return $content
 }

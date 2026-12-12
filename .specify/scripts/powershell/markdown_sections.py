@@ -41,13 +41,13 @@ def validate_section_selector(strategy: str, selector: object, *, present: bool)
             raise ValueError("selector is only valid with strategy 'replace-section'")
         return
     if (
-            not isinstance(selector, str)
-            or not selector
-            or selector != selector.lower()
-            or any(
-        char not in "-_" and unicodedata.category(char)[0] not in "LN"
-        for char in selector
-    )
+        not isinstance(selector, str)
+        or not selector
+        or selector != selector.lower()
+        or any(
+            char not in "-_" and unicodedata.category(char)[0] not in "LN"
+            for char in selector
+        )
     ):
         raise ValueError(
             "replace-section selector must be a non-empty lowercase anchor "
@@ -111,7 +111,7 @@ def _anchor(text: str) -> str:
         re.escape(prefix) + r"(\d+)Z",
         lambda match: code_contents[int(match[1])],
         text,
-        )
+    )
     return "".join(
         "-" if char == " " else char
         for char in text.lower()
@@ -120,33 +120,40 @@ def _anchor(text: str) -> str:
 
 
 def replace_section(
-        content: str,
-        replacement: str,
-        selector: str,
-        *,
-        preset: str,
-        contribution: str,
-        artifact: str,
+    content: str,
+    replacement: str,
+    selector: str,
+    *,
+    preset: str,
+    contribution: str,
+    artifact: str,
 ) -> str:
     """Replace one ATX section body without rewriting any surrounding text."""
     validate_section_selector("replace-section", selector, present=True)
     headings: list[tuple[int, str, int, int, int]] = []
     fence_marker = ""
     fence_length = 0
-    metadata = content.startswith(("---\n", "---\r\n"))
-    offset = 0
-    for number, line in enumerate(content.splitlines(keepends=True), 1):
+    in_html_comment = False
+    # Scan past a UTF-8 BOM while keeping offsets in the original content.
+    offset = 1 if content.startswith("\ufeff") else 0
+    metadata = re.match(r"---[ \t]*(?:\r\n|\r|\n)", content[offset:]) is not None
+    for number, line in enumerate(
+        re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", content[offset:]), 1
+    ):
         start = offset
         offset += len(line)
         text = line.rstrip("\r\n")
         if metadata:
-            if number > 1 and text == "---":
+            if number > 1 and re.fullmatch(r"---[ \t]*", text):
                 metadata = False
             continue
         if fence_marker:
             closing = re.fullmatch(r" {0,3}(`+|~+)[ \t]*", text)
             if closing and closing[1][0] == fence_marker and len(closing[1]) >= fence_length:
                 fence_marker = ""
+            continue
+        if in_html_comment or re.match(r" {0,3}<!--", text):
+            in_html_comment = "-->" not in text
             continue
         opening = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", text)
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
@@ -183,14 +190,22 @@ def replace_section(
         len(content),
     )
     if (
-            replacement
-            and body_start == len(content)
-            and not content.endswith(("\n", "\r"))
-            and not replacement.startswith(("\n", "\r"))
+        replacement
+        and body_start == len(content)
+        and not content.endswith(("\n", "\r"))
+        and not replacement.startswith(("\n", "\r"))
     ):
         last_newline = content.rfind("\n")
         separator = "\r\n" if last_newline > 0 and content[last_newline - 1] == "\r" else "\n"
         replacement = separator + replacement
+    if (
+        replacement
+        and body_end < len(content)
+        and not replacement.endswith(("\n", "\r"))
+    ):
+        # Keep the following heading on its own line, using the line ending
+        # that already precedes it in the target.
+        replacement += "\r\n" if content.endswith("\r\n", 0, body_end) else content[body_end - 1]
     return content[:body_start] + replacement + content[body_end:]
 
 
